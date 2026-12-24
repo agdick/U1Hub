@@ -5,7 +5,7 @@
 # See "Docker" in the README for resource sizing.
 services:
   u1-maker-hub:
-    image: ghcr.io/acherifi/u1-maker-hub:latest
+    image: ghcr.io/agdick/u1hub:latest
     platform: linux/amd64 # OrcaSlicer only ships x86_64 Linux builds
     restart: unless-stopped
     init: true # reaps the OrcaSlicer processes and forwards signals

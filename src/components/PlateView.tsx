@@ -15,7 +15,7 @@ import { JobProgress, PresetPicker, shortPreset, type Mode } from "./PrintSetup"
 import { PrintOptionsPanel, savePrintDefaults } from "./PrintOptions";
 import { ReadToolsButton } from "./ReadToolsButton";
 import { useCreatorSupports, useSupportsOption } from "@/lib/useCreatorSupports";
-import { DownloadIcon, LayersIcon, SendIcon } from "./Icons";
+import { DownloadIcon, LayersIcon, SendIcon, StopIcon } from "./Icons";
 
 /** Browser storage key for the last plate job and the setup it was sliced from. */
 const LAST_JOB = "u1.plate.lastJob";
@@ -220,6 +220,17 @@ export function PlateView({ settings: initialSettings, modes, defaults: initialD
     }
   };
 
+  // Stops a slice that is taking too long, killing the slicer on the server.
+  const cancelSlice = async () => {
+    if (!job) return;
+    setSubmitError(null);
+    try {
+      setJob(await api<Job>(`/api/jobs/${job.id}/cancel`, { method: "POST" }));
+    } catch (e) {
+      setSubmitError((e as Error).message);
+    }
+  };
+
   const sendExisting = async (plate = 1) => {
     if (!job) return;
     setSubmitError(null);
@@ -384,6 +395,11 @@ export function PlateView({ settings: initialSettings, modes, defaults: initialD
             <button type="button" className={`btn btn-lg${sliced && !stale ? "" : " btn-primary"}`} disabled={busy || !fits} onClick={slice}>
               <LayersIcon size={20} /> {busy && !sending ? "Slicing…" : sliced || sending ? "Slice again" : bedCount > 1 ? `Slice ${bedCount} plates` : "Slice plate"}
             </button>
+          {busy && !sending && (
+            <button type="button" className="btn btn-lg btn-danger" onClick={cancelSlice}>
+              <StopIcon size={20} /> Cancel slicing
+            </button>
+          )}
             {/* A multi-plate job has a send button per plate below, so a plate is always sent on purpose. */}
             {!multi && (
               <button type="button" className={`btn btn-lg${canSend || sending ? " btn-primary" : ""}`} disabled={!canSend || busy} onClick={() => sendExisting(1)}>

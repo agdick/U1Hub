@@ -17,7 +17,7 @@ import { PrintOptionsPanel, savePrintDefaults } from "./PrintOptions";
 import { ReadToolsButton } from "./ReadToolsButton";
 import { SizePanel } from "./SizePanel";
 import { ToolpathViewer } from "./ToolpathViewer";
-import { DownloadIcon, LayersIcon, PlateIcon, SendIcon } from "./Icons";
+import { DownloadIcon, LayersIcon, PlateIcon, SendIcon, StopIcon } from "./Icons";
 
 /**
  * The screen before printing, the same for a MakerWorld model and an uploaded STL or 3MF: what is
@@ -209,6 +209,17 @@ export function PrintSetup(props: Props) {
     }
   };
 
+  // Stops a slice that is taking too long, killing the slicer on the server.
+  const cancelSlice = async () => {
+    if (!job) return;
+    setError(null);
+    try {
+      setJob(await api<Job>(`/api/jobs/${job.id}/cancel`, { method: "POST" }));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
   const sendExisting = async () => {
     if (!job) return;
     setError(null);
@@ -383,6 +394,11 @@ export function PrintSetup(props: Props) {
           <button type="button" className={`btn btn-lg${sliced && !stale ? "" : " btn-primary"}`} disabled={blocked} onClick={slice}>
             <LayersIcon size={20} /> {busy && !sending ? "Slicing…" : sliced || sending ? "Slice again" : "Slice for U1"}
           </button>
+        {busy && !sending && (
+          <button type="button" className="btn btn-lg btn-danger" onClick={cancelSlice}>
+            <StopIcon size={20} /> Cancel slicing
+          </button>
+        )}
           <button type="button" className={`btn btn-lg${canSend || sending ? " btn-primary" : ""}`} disabled={!canSend || busy} onClick={sendExisting}>
             <SendIcon size={20} /> {sending ? "Sending…" : sent ? "Sent to printer" : "Send to printer"}
           </button>

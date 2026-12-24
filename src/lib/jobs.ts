@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { JOB_DIR, readSettings } from "./store.ts";
 import { downloadInstance, MakerWorldError } from "./makerworld.ts";
 import { readProject } from "./threemf.ts";
-import { sliceForU1, type PrintMode, type PrintOptions } from "./slicer.ts";
+import { SliceCancelledError, sliceForU1, type PrintMode, type PrintOptions } from "./slicer.ts";
 import type { PlateTransform } from "./geometry.ts";
 import type { PlateEntry } from "./plate.ts";
 import { combineProjects } from "./combine.ts";
@@ -79,6 +79,9 @@ const STEP_LABELS: Record<StepKey, string> = {
 };
 
 const registry: Map<string, Job> = ((globalThis as { __u1Jobs?: Map<string, Job> }).__u1Jobs ??= new Map());
+/** One per job that is downloading, preparing or slicing; aborting it stops that work (see cancelJob). */
+const controllers: Map<string, AbortController> = ((globalThis as { __u1JobControllers?: Map<string, AbortController> }).__u1JobControllers ??=
+  new Map());
 
 function jobFile(id: string) {
   return path.join(JOB_DIR, id, "job.json");
@@ -93,11 +96,31 @@ export function getJob(id: string): Job | null {
   if (!/^[a-f0-9-]{36}$/.test(id)) return null;
   const live = registry.get(id);
   if (live) return live;
+  let job: Job;
   try {
-    return JSON.parse(fs.readFileSync(jobFile(id), "utf8"));
+    job = JSON.parse(fs.readFileSync(jobFile(id), "utf8"));
   } catch {
     return null;
   }
+  // Saved as running but not running in this process: the app stopped or restarted mid-job.
+  // Nothing will ever finish it, so mark it failed instead of leaving it spinning forever.
+  if (job.status === "running") fail(job, new Error("The app restarted while this job was working. Slice again."));
+  return job;
+}
+
+/**
+ * Stops a job that is still downloading, preparing or slicing, killing the slicer if it is running.
+ * Refused once the job has moved on to the printer: a print is stopped from the printer page.
+ */
+export function cancelJob(id: string): Job {
+  const job = getJob(id);
+  if (!job) throw new Error("Job not found.");
+  if (job.status !== "running") throw new Error("This job is not running.");
+  const preparing = job.steps.some((s) => (s.key === "download" || s.key === "presets" || s.key === "slice") && (s.state === "pending" || s.state === "running"));
+  if (!preparing) throw new Error("This job is already being sent to the printer. To stop the print, use Cancel on the My printer page.");
+  controllers.get(id)?.abort();
+  fail(job, new SliceCancelledError());
+  return job;
 }
 
 export function listJobs(limit = 20): Job[] {
@@ -138,7 +161,9 @@ export function createJob(input: NewJob): Job {
   };
   registry.set(job.id, job);
   save(job);
-  void runJob(job);
+  const controller = new AbortController();
+  controllers.set(job.id, controller);
+  void runJob(job, controller.signal).finally(() => controllers.delete(job.id));
   return job;
 }
 
@@ -202,6 +227,8 @@ export async function queueJob(id: string, action: QueueAction, target?: number)
 }
 
 function setStep(job: Job, key: StepKey, state: StepState, detail = "") {
+  // Every stage of a job reports through here, so this is where a cancelled job stops.
+  if (controllers.get(job.id)?.signal.aborted) throw new SliceCancelledError();
   const step = job.steps.find((s) => s.key === key)!;
   step.state = state;
   if (detail) step.detail = detail;
@@ -217,7 +244,7 @@ function fail(job: Job, err: unknown) {
   save(job);
 }
 
-async function runJob(job: Job) {
+async function runJob(job: Job, signal: AbortSignal) {
   const dir = path.join(JOB_DIR, job.id);
   try {
     const settings = readSettings();
@@ -304,6 +331,7 @@ async function runJob(job: Job) {
         plate: job.items?.length ? 1 : job.plate,
         transform: job.transform,
         onLog,
+        signal,
       });
       plates.push({ gcode: result.gcodeFiles[0], project: result.exported3mf, stats: readGcodeStats(result.gcodeFiles[0]), remoteName: null });
       if (result.layers) adaptive.push(result.layers);
@@ -328,7 +356,8 @@ async function runJob(job: Job) {
       save(job);
     }
   } catch (err) {
-    fail(job, err);
+    // cancelJob has already marked the job; don't record it twice.
+    if (!(err instanceof SliceCancelledError && signal.aborted)) fail(job, err);
   }
 }
 

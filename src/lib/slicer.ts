@@ -158,6 +158,8 @@ export type SliceRequest = {
   /** Resize and rotate the plate as one piece. */
   transform?: PlateTransform;
   onLog?: (line: string) => void;
+  /** Aborting it stops the slicer at once; the slice then fails with SliceCancelledError. */
+  signal?: AbortSignal;
 };
 
 export type SliceResult = {
@@ -217,7 +219,7 @@ export async function sliceForU1(req: SliceRequest): Promise<SliceResult> {
     const probe = path.join(presetDir, "probe.stl");
     fs.writeFileSync(probe, cubeStl(10));
     const fullConfigPath = path.join(presetDir, "full_config.json");
-    await run(SLICER_BIN, [...presetArgs, "--export-settings", fullConfigPath, probe], req.workDir, onLog);
+    await run(SLICER_BIN, [...presetArgs, "--export-settings", fullConfigPath, probe], req.workDir, onLog, req.signal);
     const fullConfig = JSON.parse(fs.readFileSync(fullConfigPath, "utf8"));
     // Step 2: swap it into the project so no Bambu-only value survives.
     onLog("Replacing the Bambu settings inside the 3MF");
@@ -258,7 +260,7 @@ export async function sliceForU1(req: SliceRequest): Promise<SliceResult> {
     "--export-3mf", exportName,
     input,
   ];
-  await run(SLICER_BIN, args, req.workDir, onLog);
+  await run(SLICER_BIN, args, req.workDir, onLog, req.signal);
   const gcodeFiles = fs
     .readdirSync(outDir)
     .filter((f) => f.endsWith(".gcode"))
@@ -320,9 +322,27 @@ const CLI_ERRORS: Record<number, string> = {
 
 export class SlicerError extends Error {}
 
-function run(bin: string, args: string[], cwd: string, onLog?: (line: string) => void): Promise<string> {
+/** Thrown when a slice is stopped on purpose (the Cancel button), not because it failed. */
+export class SliceCancelledError extends SlicerError {
+  constructor() {
+    super("Slicing was cancelled.");
+  }
+}
+
+function run(bin: string, args: string[], cwd: string, onLog?: (line: string) => void, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { cwd });
+    if (signal?.aborted) return reject(new SliceCancelledError());
+    // Its own process group, so a stop reaches OrcaSlicer itself and not just the AppRun launcher in front of it.
+    const child = spawn(bin, args, { cwd, detached: true });
+    // SIGKILL: OrcaSlicer can take a long time to act on SIGTERM in the middle of a slice.
+    const killAll = () => {
+      try {
+        process.kill(-child.pid!, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+    };
+    signal?.addEventListener("abort", killAll, { once: true });
     let output = "";
     const collect = (chunk: Buffer) => {
       const text = chunk.toString();
@@ -331,17 +351,21 @@ function run(bin: string, args: string[], cwd: string, onLog?: (line: string) =>
     };
     child.stdout.on("data", collect);
     child.stderr.on("data", collect);
-    const timer = setTimeout(() => child.kill("SIGKILL"), 15 * 60 * 1000);
+    const timer = setTimeout(killAll, 15 * 60 * 1000);
     child.on("error", (err) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", killAll);
+      if (signal?.aborted) return reject(new SliceCancelledError());
       reject(new SlicerError(`Could not start the slicer at ${bin}: ${err.message}`));
     });
-    child.on("close", (code, signal) => {
+    child.on("close", (code, exitSignal) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", killAll);
+      if (signal?.aborted) return reject(new SliceCancelledError());
       if (code === 0) return resolve(output);
       const signed = code === null ? null : code > 127 ? code - 256 : code;
-      const reason = signal
-        ? `The slicer crashed (${signal}).`
+      const reason = exitSignal
+        ? `The slicer crashed (${exitSignal}).`
         : (signed !== null && CLI_ERRORS[signed]) || `The slicer stopped with code ${signed}.`;
       const detail = output.split("\n").filter((l) => /error|not in range|failed/i.test(l)).slice(-5).join("\n");
       reject(new SlicerError(detail ? `${reason}\n${detail}` : reason));
